@@ -133,8 +133,8 @@ int platform_file_delete(const char* path) {
 #endif
 }
 
-int platform_make_dir(const char* path) {
-    if (!path) return -1;
+static int platform_make_dir_one(const char* path) {
+    if (!path || !path[0]) return -1;
 #ifdef _WIN32
     WCHAR wpath[PATH_MAX];
     if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, PATH_MAX) == 0) return -1;
@@ -147,6 +147,54 @@ int platform_make_dir(const char* path) {
     if (errno == EEXIST) return 0;
     return -1;
 #endif
+}
+
+static int platform_is_sep(char c) {
+#ifdef _WIN32
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+int platform_make_dir(const char* path) {
+    if (!path || !path[0]) return -1;
+    if (platform_make_dir_one(path) == 0) return 0;
+
+    char tmp[PATH_MAX];
+    size_t plen = strlen(path);
+    if (plen >= sizeof(tmp)) return -1;
+    memcpy(tmp, path, plen + 1);
+    while (plen > 1 && platform_is_sep(tmp[plen - 1])) tmp[--plen] = '\0';
+    size_t start = 0;
+#ifdef _WIN32
+    if (plen >= 2 && tmp[1] == ':') {
+        start = 2;
+        if (start < plen && platform_is_sep(tmp[start])) start++;
+    }
+    else if (plen >= 2 && platform_is_sep(tmp[0]) && platform_is_sep(tmp[1])) {
+        size_t s = 2;
+        int seps = 0;
+        while (s < plen && seps < 2) {
+            if (platform_is_sep(tmp[s])) seps++;
+            s++;
+        }
+        start = s;
+    }
+#else
+    if (plen >= 1 && platform_is_sep(tmp[0])) start = 1;
+#endif
+
+    int rc = -1;
+    for (size_t i = start; i < plen; ++i) {
+        if (!platform_is_sep(tmp[i])) continue;
+        char saved = tmp[i];
+        tmp[i] = '\0';
+        rc = platform_make_dir_one(tmp);
+        tmp[i] = saved;
+        if (rc != 0) return rc;
+    }
+    return platform_make_dir_one(tmp);
 }
 #if 0
 #include <errno.h>
@@ -640,7 +688,6 @@ int platform_stream_file_payload(int client_socket, const char* path, long start
         struct stat st; if (fstat(fd, &st) == 0) remain = (long)st.st_size - start; else remain = 0;
     }
     if (remain <= 0) { close(fd); unregister_stream_by_sock(client_socket); return 0; }
-    /* Try sendfile() for zero-copy kernel-mode transfer; fall back to manual loop on EAGAIN/EINTR. */
     off_t sf_off = offset;
     long sf_remain = remain;
     int used_sendfile = 0;
@@ -660,7 +707,6 @@ int platform_stream_file_payload(int client_socket, const char* path, long start
         break;
     }
     if (sf_remain == 0) { close(fd); unregister_stream_by_sock(client_socket); return 0; }
-    /* Fallback: manual read/send loop (only if sendfile was not usable or failed mid-stream). */
     if (!used_sendfile) {
         char buf[65536];
         off_t off = offset;
@@ -990,6 +1036,12 @@ void platform_set_socket_options(int sock) {
     int sz = 256 * 1024;
     setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char*)&sz, sizeof(sz));
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char*)&sz, sizeof(sz));
+    /* Accepted sockets inherit non-blocking mode from the listener on Windows.
+       Force blocking mode so WebSocket reader threads (and slow uploads) work. */
+    {
+        u_long blocking = 0;
+        ioctlsocket(sock, FIONBIO, &blocking);
+    }
 #else
     struct timeval rcv, snd;
     rcv.tv_sec = 30; rcv.tv_usec = 0;
@@ -1007,6 +1059,10 @@ void platform_set_socket_options(int sock) {
     int sz = 256 * 1024;
     setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+    {
+        int flags = fcntl(sock, F_GETFL, 0);
+        if (flags != -1) fcntl(sock, F_SETFL, flags & ~O_NONBLOCK);
+    }
 #endif
 }
 

@@ -814,7 +814,7 @@ static int read_record(thumbdb_instance_t* inst, FILE* f, record_t* rec, int is_
                 free(rec->filename); rec->filename = NULL; free(rec->dir_indexes); rec->dir_indexes = NULL; return -1;
             }
             rec->filename[maybe_strlen] = '\0';
-            /* Writer does not update the numeric base for string filenames. */
+C
         } else {
             fseek(f, before_strlen, SEEK_SET);
             rec->filename = malloc(32);

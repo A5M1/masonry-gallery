@@ -27,10 +27,10 @@
   * @brief Represents the severity of a log message.
   */
 typedef enum {
-    LOG_LEVEL_DEBUG,  /**< Detailed debugging messages. */
-    LOG_LEVEL_INFO,   /**< General informational messages. */
-    LOG_LEVEL_WARN,   /**< Warnings about potential issues. */
-    LOG_LEVEL_ERROR   /**< Errors or failures requiring attention. */
+    LOG_LEVEL_DEBUG,  
+    LOG_LEVEL_INFO,   
+    LOG_LEVEL_WARN,   
+    LOG_LEVEL_ERROR   
 } LogLevel;
 
 /**

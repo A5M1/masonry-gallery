@@ -238,6 +238,26 @@ static void ws_send_thumb_snapshot(int c, const char* dirparam) {
 #define MAX_WS_FRAME_SIZE (1 * 1024 * 1024)
 #define MAX_WS_MESSAGE_SIZE (2 * 1024 * 1024)
 
+static int ws_recv_retry(int s, char* buf, int len) {
+    for (;;) {
+        int r = recv(s, buf, len, 0);
+        if (r >= 0) return r;
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAETIMEDOUT || err == WSAEINTR) {
+            platform_sleep_ms(10);
+            continue;
+        }
+#else
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ETIMEDOUT) {
+            platform_sleep_ms(10);
+            continue;
+        }
+#endif
+        return r;
+    }
+}
+
 static void* websocket_client_thread(void* arg) {
     int c = *(int*)arg;
     free(arg);
@@ -250,7 +270,7 @@ static void* websocket_client_thread(void* arg) {
 
     for (;;) {
         unsigned char hdr[2];
-        int r = recv(c, (char*)hdr, 2, 0);
+        int r = ws_recv_retry(c, (char*)hdr, 2);
         if (r <= 0) break;
 
         int fin = (hdr[0] & 0x80) != 0;
@@ -261,12 +281,12 @@ static void* websocket_client_thread(void* arg) {
         
         if (payload_len == 126) {
             unsigned char ext[2];
-            if (recv(c, (char*)ext, 2, 0) != 2) break;
+            if (ws_recv_retry(c, (char*)ext, 2) != 2) break;
             payload_len = ((uint64_t)ext[0] << 8) | ext[1];
         }
         else if (payload_len == 127) {
             unsigned char ext[8];
-            if (recv(c, (char*)ext, 8, 0) != 8) break;
+            if (ws_recv_retry(c, (char*)ext, 8) != 8) break;
             payload_len = 0;
             for (int i = 0; i < 8; ++i)
                 payload_len = (payload_len << 8) | ext[i];
@@ -281,7 +301,7 @@ static void* websocket_client_thread(void* arg) {
         }
 
         unsigned char mask[4] = { 0 };
-        if (masked && recv(c, (char*)mask, 4, 0) != 4) break;
+        if (masked && ws_recv_retry(c, (char*)mask, 4) != 4) break;
 
         unsigned char* payload = NULL;
         if (payload_len > sizeof(small_buf)) {
@@ -296,7 +316,7 @@ static void* websocket_client_thread(void* arg) {
 
         size_t got = 0;
         while (got < payload_len) {
-            int rc = recv(c, (char*)payload + got, (int)(payload_len - got), 0);
+            int rc = ws_recv_retry(c, (char*)payload + got, (int)(payload_len - got));
             if (rc <= 0) { if (payload != small_buf) free(payload); exit_flag = 1; break; }
             got += rc;
         }
@@ -586,7 +606,9 @@ int websocket_register_socket(int client_socket, char* request_headers) {
     p = json_str(p, "message", "connected", &rem);
     if (session && session[0]) p = json_str(p, "session", session, &rem);
     p = json_objClose(p, &rem);
+    ws_lock();
     send_ws_frame_opcode(client_socket, 0x1, (const unsigned char*)jb, p - jb);
+    ws_unlock();
 
     if (session) free(session);
 

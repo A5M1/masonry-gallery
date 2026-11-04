@@ -109,3 +109,5 @@ v6-fancybox.css
 *.o
 *.obj
 .kilo/run-script.ps1
+AGENTS.md
+ARCHITECTURE.md
