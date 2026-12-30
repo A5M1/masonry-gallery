@@ -1,4 +1,5 @@
 #include "api_handlers.h"
+#include "memcache.h"
 #include "directory.h"
 #include "http.h"
 #include "utils.h"
@@ -640,6 +641,8 @@ static thread_mutex_t tree_cache_mutex;
 static int tree_cache_mutex_inited = 0;
 
 static void invalidate_tree_cache(void) {
+	invalidate_api_tree();
+	mc_del("legacy_folders");
 	if (!tree_cache_mutex_inited) {
 		if (thread_mutex_init(&tree_cache_mutex) == 0) tree_cache_mutex_inited = 1;
 	}
@@ -667,6 +670,17 @@ static void build_tree_root(char** pbuf, size_t* cap, size_t* used, const char* 
 }
 
 void handle_api_tree(int c, bool keep_alive) {
+#ifndef OLD_TREE
+	size_t gf_count = 0;
+	char** gfolders = get_gallery_folders(&gf_count);
+	char* r = build_api_tree_from_array((const char* const*)gfolders, gf_count);
+	if (r) {
+		send_header(c, 200, "OK", "application/json; charset=utf-8", (long)strlen(r), NULL, 0, keep_alive);
+		send(c, r, (int)strlen(r), 0);
+		mc_free(r);
+		return;
+	}
+#else
 	if (!tree_cache_mutex_inited) {
 		if (thread_mutex_init(&tree_cache_mutex) == 0) tree_cache_mutex_inited = 1;
 	}
@@ -718,6 +732,7 @@ void handle_api_tree(int c, bool keep_alive) {
 	send_header(c, 200, "OK", "application/json; charset=utf-8", (long)used, NULL, 0, keep_alive);
 	send(c, buf, (int)used, 0);
 	free(buf);
+#endif
 }
 void handle_api_folders(int c, char* qs, bool keep_alive) {
 	char dirparam[PATH_MAX] = { 0 };
@@ -1164,17 +1179,15 @@ void handle_api_list_folders(int c, bool keep_alive) {
 void handle_legacy_folders(int c, bool keep_alive) {
 	LOG_DEBUG("handle_legacy_folders requested");
 	const int STACK_INIT = 64; const int SUBDIR_INIT = 32; const int STACK_GROW = 64;
-	if (!legacy_folders_mutex_inited) { thread_mutex_init(&legacy_folders_mutex); legacy_folders_mutex_inited = 1; }
-	time_t now = time(NULL);
-	thread_mutex_lock(&legacy_folders_mutex);
-	if (legacy_folders_cache && (now - legacy_folders_cache_time) < 5) {
-		size_t used = legacy_folders_cache_len;
-		send_header(c, 200, "OK", "application/json; charset=utf-8", (long)used, NULL, 0, keep_alive);
-		send(c, legacy_folders_cache, (int)used, 0);
-		thread_mutex_unlock(&legacy_folders_mutex);
-		return;
+	{
+		char* mc = mc_get("legacy_folders");
+		if (mc) {
+			send_header(c, 200, "OK", "application/json; charset=utf-8", (long)strlen(mc), NULL, 0, keep_alive);
+			send(c, mc, (int)strlen(mc), 0);
+			mc_free(mc);
+			return;
+		}
 	}
-	thread_mutex_unlock(&legacy_folders_mutex);
 	char** stack = malloc(STACK_INIT * sizeof(char*));
 	if (!stack) { send_text(c, 500, "Internal Server Error", "Memory error", keep_alive); return; }
 	int sp = 0, stack_cap = STACK_INIT;
@@ -1251,18 +1264,17 @@ void handle_legacy_folders(int c, bool keep_alive) {
 
 	ensure_json_buf(&out, &cap, used, 2);
 	out[used++] = ']';
-	thread_mutex_lock(&legacy_folders_mutex);
-	if (legacy_folders_cache) free(legacy_folders_cache);
-	legacy_folders_cache = malloc(used);
-	if (legacy_folders_cache) {
-		memcpy(legacy_folders_cache, out, used);
-		legacy_folders_cache_len = used;
-		legacy_folders_cache_time = time(NULL);
+	out = realloc(out, used + 1);
+	if (out) {
+		out[used] = '\0';
+		mc_set_ex("legacy_folders", out, 60);
+		send_header(c, 200, "OK", "application/json; charset=utf-8", (long)used, NULL, 0, keep_alive);
+		send(c, out, (int)used, 0);
+		free(out);
+	} else {
+		send_text(c, 500, "Internal Server Error", "Out of memory", keep_alive);
 	}
-	thread_mutex_unlock(&legacy_folders_mutex);
-	send_header(c, 200, "OK", "application/json; charset=utf-8", (long)used, NULL, 0, keep_alive);
-	send(c, legacy_folders_cache ? legacy_folders_cache : out, (int)used, 0);
-	free(out); free(stack);
+	free(stack);
 }
 void handle_legacy_files(int c, char* qs, bool keep_alive) {
 	char dirparam[PATH_MAX] = { 0 };
@@ -2510,34 +2522,10 @@ int handle_single_request(int c, char* headers, char* body, size_t headers_len, 
 			const char* sub_path = url + len;
 			if (strcmp(static_routes[i].base_dir, BASE_DIR) == 0) {
 				if (*sub_path != '\0') {
-					const char* p = sub_path;
-					const char* slash = strchr(p, '/');
-					if (slash) {
-						char first_comp[PATH_MAX]; size_t fi = 0;
-						while (p && *p && *p != '/' && fi + 1 < sizeof(first_comp)) first_comp[fi++] = *p++;
-						first_comp[fi] = '\0';
-						if (fi > 0) {
-							char base_buf[PATH_MAX];
-							snprintf(base_buf, sizeof(base_buf), "%s" DIR_SEP_STR "%s", BASE_DIR, first_comp);
-							normalize_path(base_buf);
-							base_for_route = strdup(base_buf);
-							sub_path = slash + 1;
-							while (*sub_path == '/') sub_path++;
-							serve_file(c, base_for_route, sub_path, static_routes[i].allow_range ? range : NULL, keep_alive);
-							free((void*)base_for_route);
-							SAFE_FREE(range);
-							return 0;
-						}
-					}
-					else {
-						size_t gf_count = 0; char** gfolders = get_gallery_folders(&gf_count);
-						if (gf_count > 0 && gfolders[0] && gfolders[0][0]) {
-							base_for_route = gfolders[0];
-							serve_file(c, base_for_route, sub_path, static_routes[i].allow_range ? range : NULL, keep_alive);
-							SAFE_FREE(range);
-							return 0;
-						}
-					}
+					while (*sub_path == '/') sub_path++;
+					serve_file(c, BASE_DIR, sub_path, static_routes[i].allow_range ? range : NULL, keep_alive);
+					SAFE_FREE(range);
+					return 0;
 				}
 			}
 			serve_file(c, base_for_route, sub_path, static_routes[i].allow_range ? range : NULL, keep_alive);

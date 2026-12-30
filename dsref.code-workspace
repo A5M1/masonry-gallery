@@ -111,7 +111,8 @@
 		},
 		"prettier.bracketSpacing": false,
 		"problemsFilter.autoFilterEnabled": true,
-		"liveServer.settings.multiRootWorkspaceName": "dsref"
+		"liveServer.settings.multiRootWorkspaceName": "dsref",
+		"svn.ignoreMissingSvnWarning": true
 
 	},
 	"launch": {

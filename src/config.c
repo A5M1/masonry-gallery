@@ -3,6 +3,7 @@
 #include "logging.h"
 #include "directory.h"
 #include "utils.h"
+#include "memcache.h"
 
 #define CONFIG_FILE "galleria.conf"
 
@@ -23,6 +24,7 @@ int exif_extraction_enabled = 0;
 char exif_tool_path[PATH_MAX] = {0};
 
 void load_config(void) {
+	memcache_set_galleria_dir(BASE_DIR);
 	get_config_path(config_file_path, sizeof(config_file_path));
 	FILE* f = fopen(config_file_path, "r");
 	if (!f) {
@@ -117,6 +119,20 @@ void load_config(void) {
 		strncpy(BASE_DIR, gallery_folders[0], PATH_MAX);
 		BASE_DIR[PATH_MAX-1] = '\0';
 		normalize_path(BASE_DIR);
+		size_t bl = strlen(BASE_DIR);
+		while (bl > 1 && (BASE_DIR[bl - 1] == DIR_SEP || BASE_DIR[bl - 1] == '/' || BASE_DIR[bl - 1] == '\\')) {
+			size_t min_len = (bl >= 3 && BASE_DIR[1] == ':') ? 3 : 1;
+			if (bl - 1 < min_len) break;
+			BASE_DIR[--bl] = '\0';
+		}
+	}
+
+	if (gallery_folder_count > 0) {
+		char* tree_json = build_api_tree_from_array((const char* const*)gallery_folders, gallery_folder_count);
+		if (tree_json) {
+			LOG_DEBUG("config: prebuilt /api/tree cache (%zu bytes)", strlen(tree_json));
+			mc_free(tree_json);
+		}
 	}
 }
 

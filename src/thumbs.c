@@ -10,6 +10,7 @@
 #include "config.h"
 #include "common.h"
 #include "websocket.h"
+#include "memcache.h"
 atomic_int ffmpeg_active = ATOMIC_VAR_INIT(0);
 #define THUMB_COMMAND_THREADS 1
 #define WAL_DIR_NAME "wal"
@@ -530,6 +531,11 @@ static void run_thumb_job(thumb_job_t* job) {
     else
         LOG_WARN("[%d/%d] Thumbnail generation failed; skipping WAL and thumb_ready for %s",
             job->index, job->total, job->input);
+    {
+        char inflight_key[PATH_MAX + 16];
+        snprintf(inflight_key, sizeof(inflight_key), "thumbjob:%s", job->output);
+        mc_del(inflight_key);
+    }
 }
 static void generate_thumb_inline_and_record(const char* input, const char* output, int scale, int q, int index, int total) {
     thumb_job_t temp;
@@ -1960,6 +1966,17 @@ void schedule_or_generate_thumb(const char* input, const char* output, progress_
     if (is_file(small_fs) && is_file(large_fs)) {
         thread_mutex_unlock(&thumb_job_mutex);
         return;
+    }
+    {
+        char inflight_key[PATH_MAX + 16];
+        snprintf(inflight_key, sizeof(inflight_key), "thumbjob:%s", output);
+        char* existing = mc_get(inflight_key);
+        if (existing) {
+            mc_free(existing);
+            thread_mutex_unlock(&thumb_job_mutex);
+            return;
+        }
+        mc_set_ex(inflight_key, "1", 600);
     }
 
     thumb_job_t* job = calloc(1, sizeof(thumb_job_t));

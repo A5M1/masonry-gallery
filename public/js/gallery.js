@@ -500,6 +500,7 @@
 			true
 		);
 	}
+var wsHealthy = false;
 function setupThumbSocket() {
 	try {
 		var proto = location.protocol === "https:" ? "wss://" : "ws://";

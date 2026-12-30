@@ -1036,8 +1036,6 @@ void platform_set_socket_options(int sock) {
     int sz = 256 * 1024;
     setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char*)&sz, sizeof(sz));
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char*)&sz, sizeof(sz));
-    /* Accepted sockets inherit non-blocking mode from the listener on Windows.
-       Force blocking mode so WebSocket reader threads (and slow uploads) work. */
     {
         u_long blocking = 0;
         ioctlsocket(sock, FIONBIO, &blocking);
@@ -1106,9 +1104,14 @@ bool platform_real_path(const char* in, char* out) {
 }
 
 bool platform_safe_under(const char* base_real, const char* path_real) {
+	if (!base_real || !path_real) return false;
 	size_t n = strlen(base_real);
+	while (n > 0 && (base_real[n - 1] == DIR_SEP || base_real[n - 1] == '/' || base_real[n - 1] == '\\')) {
+		if (n == 1) break;
+		n--;
+	}
 #ifdef _WIN32
-	return _strnicmp(base_real, path_real, n) == 0 && (path_real[n] == DIR_SEP || path_real[n] == '\0');
+	return _strnicmp(base_real, path_real, n) == 0 && (path_real[n] == DIR_SEP || path_real[n] == '/' || path_real[n] == '\0');
 #else
 	return strncmp(base_real, path_real, n) == 0 && (path_real[n] == DIR_SEP || path_real[n] == '\0');
 #endif

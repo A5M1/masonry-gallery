@@ -84,7 +84,7 @@ $(BUILD_DIR)/$1
 endef
 
 SRCS=$(shell find $(SRC_DIR) -name '*.c')
-RUST_LIB_WIN=$(RUST_DIR)/target/release/galleria.dll.lib
+RUST_LIB_WIN=$(RUST_DIR)/target/release/libgalleria.dll.a
 RUST_DLL_WIN=$(RUST_DIR)/target/release/galleria.dll
 RUST_LIB_LINUX=$(RUST_DIR)/target/release/libgalleria.so
 
@@ -172,15 +172,17 @@ linux-arm: buildbn $(OBJS_LINUX_ARM)
 rust-lib:
 	@echo "[Cargo] Building Rust database library..."
 	@cd $(RUST_DIR) && cargo build --release --lib -p galleria
+	@mkdir -p $(DIST_DIR)
+	@if [ -f "$(RUST_DLL_WIN)" ]; then cp -f $(RUST_DLL_WIN) $(DIST_DIR)/ && echo "[COPY] $(RUST_DLL_WIN) -> $(DIST_DIR)/"; fi
 
-rust-release:
+rust-release: rust-lib
 	@echo "[Cargo] Building Rust view release..."
 	@cd $(RUST_DIR) && cargo build --release -p galleria-view
 	@mkdir -p $(DIST_DIR)
 	@cp $(RUST_DIR)/target/release/galleria-view$(EXE) $(EXEC_RUST_RELEASE) 2>/dev/null || true
 	@$(MAKE) copy-assets
 
-rust-debug:
+rust-debug: rust-lib
 	@echo "[Cargo] Building Rust view debug..."
 	@cd $(RUST_DIR) && cargo build -p galleria-view
 	@mkdir -p $(DIST_DIR)
@@ -205,12 +207,16 @@ tdb-editor-debug:
 buildbn:
 	@if [ -d "$(BUILDBN_DIR)" ]; then \
 		echo "[BUILDBN] Building web bundle..."; \
-		cd $(BUILDBN_DIR) && (npm run build || node build.js) 2>/dev/null || true; \
+		if [ ! -d "$(BUILDBN_DIR)/node_modules" ]; then \
+			echo "[BUILDBN] Installing npm dependencies..."; \
+			(cd $(BUILDBN_DIR) && npm install) || exit 1; \
+		fi; \
+		(cd $(BUILDBN_DIR) && node build.js) || exit 1; \
 	fi
 	@if [ -d "$(BUILDBN_DIR)/dist" ]; then \
 		echo "[COPY] buildbn/dist -> public/bundle"; \
 		mkdir -p public/bundle; \
-		cp $(BUILDBN_DIR)/dist/*.js public/bundle/ 2>/dev/null || true; \
+		cp $(BUILDBN_DIR)/dist/*.js public/bundle/ || exit 1; \
 		cp $(BUILDBN_DIR)/dist/*.map public/bundle/ 2>/dev/null || true; \
 	fi
 

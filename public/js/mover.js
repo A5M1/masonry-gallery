@@ -49,10 +49,20 @@ function getVideoMime(ext) {
 	}
 }
 
+function flattenTreePaths(node, out) {
+	if (!node) return out;
+	if (node.path) out.push(node.path);
+	if (Array.isArray(node.children)) {
+		for (const child of node.children) flattenTreePaths(child, out);
+	}
+	return out;
+}
+
 async function loadFolders() {
 	log("loadFolders()");
-	const res = await fetch("/folders");
-	folders = await res.json();
+	const res = await fetch("/api/tree");
+	const data = await res.json();
+	folders = flattenTreePaths(data, []);
 	log("folders loaded", folders.length);
 	const tree = buildTree(folders);
 	renderTree(document.getElementById("folderList"), tree, true);

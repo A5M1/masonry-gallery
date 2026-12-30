@@ -1,5 +1,6 @@
 use std::path::Path;
 
+pub mod cache;
 pub mod db;
 
 pub use self::db::{MediaVaultDB, ThumbDb};

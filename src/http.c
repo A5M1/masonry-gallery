@@ -217,6 +217,7 @@ static void ensure_range_reqs_init(void) {
 }
 
 static int range_request_allowed(int sock, const char* path) {
+#ifdef RATE_LIMIT_ENABLED
 	const long WINDOW_MS = 60 * 1000L;
 	const int MAX_PER_WINDOW = 50;
 	long now = now_ms_local();
@@ -251,8 +252,11 @@ static int range_request_allowed(int sock, const char* path) {
 	}
 	thread_mutex_unlock(&g_range_req_mutex);
 	return 0;
+#else
+	(void)sock; (void)path;
+	return 1;
+#endif
 }
-
 
 void send_header(int c, int status, const char* text, const char* ctype, long len, const range_t* r, long fs, int keep) {
 	char hbuf[1024];
@@ -297,13 +301,15 @@ void send_file_stream(int c, const char* path, const char* range, int keep) {
 	const char* ctype=mime_for(path);
 	long start=0, sz=fsz;int code=200;const char* txt="OK";
 	if(r.is_range) {
-		if (!range_request_allowed(c, path)) {
+#ifdef RATE_LIMIT_ENABLED
+	if (!range_request_allowed(c, path)) {
 			LOG_WARN("Too many Range requests from socket %d for %s", c, path);
 			char hbuf[256];
 			snprintf(hbuf, sizeof(hbuf), "HTTP/1.1 429 Too Many Requests\r\nConnection: %s\r\nContent-Length: 0\r\n\r\n", keep ? "keep-alive" : "close");
 			send(c, hbuf, (int)strlen(hbuf), 0);
 			return;
 		}
+#endif
 		if (r.start < 0) r.start = 0;
 		if (fsz <= 0) {
 			char hbuf[256];

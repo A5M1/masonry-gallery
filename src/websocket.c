@@ -9,6 +9,7 @@
 #include "directory.h"
 #include "platform.h"
 #include "thumbs.h"
+#include "memcache.h"
 
 #define MAX_WS_CLIENTS 256
 
@@ -455,6 +456,8 @@ static void* websocket_client_thread(void* arg) {
                                         mp = json_str(mp, "type", "folderAdded", &rem_msg);
                                         mp = json_str(mp, "path", dest, &rem_msg);
                                         mp = json_objClose(mp, &rem_msg);
+                                        invalidate_api_tree();
+                                        mc_del("legacy_folders");
                                         websocket_broadcast(msg);
                                     }
                                     else {

@@ -12,9 +12,11 @@
 #include "memory.h"
 #include "platform.h"
 #include "websocket.h"
+#include "memcache.h"
 
 int main(int argc, char** argv) {
     log_init();
+    mc_init();
     install_exception_handlers();
     exception_handler_register_thread("main", "main");
     if (mem_init() != 0) {
