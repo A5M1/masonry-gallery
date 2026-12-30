@@ -11,21 +11,66 @@
 #include "thumbs.h"
 #include "memcache.h"
 
+
 #define MAX_WS_CLIENTS 256
+#define MAX_WS_QUEUE 1024
+
+typedef struct ws_out_msg {
+    char* data;
+    size_t len;
+    struct ws_out_msg* next;
+} ws_out_msg_t;
 
 typedef struct {
     int sock;
     char topic[PATH_MAX];
     char session_id[64];
     uint64_t last_sent_id;
+    ws_out_msg_t* out_head;
+    ws_out_msg_t* out_tail;
+    size_t out_count;
 } ws_client_t;
 
 static ws_client_t ws_clients[MAX_WS_CLIENTS];
 static int ws_count = 0;
 static thread_mutex_t ws_mutex;
+static atomic_int ws_writer_running = 0;
+static atomic_int ws_writer_done = 0;
 
 static inline void ws_lock(void) { thread_mutex_lock(&ws_mutex); }
 static inline void ws_unlock(void) { thread_mutex_unlock(&ws_mutex); }
+
+static void ws_free_queue_locked(ws_client_t* client) {
+    ws_out_msg_t* msg = client->out_head;
+    while (msg) {
+        ws_out_msg_t* next = msg->next;
+        free(msg->data);
+        free(msg);
+        msg = next;
+    }
+    client->out_head = NULL;
+    client->out_tail = NULL;
+    client->out_count = 0;
+}
+
+static void ws_reset_client_locked(int index) {
+    ws_client_t* client = &ws_clients[index];
+    ws_free_queue_locked(client);
+    client->sock = -1;
+    client->topic[0] = '\0';
+    client->session_id[0] = '\0';
+    client->last_sent_id = 0;
+    if (ws_count > 0) ws_count--;
+}
+
+static void ws_kill_socket(int sock) {
+    if (sock < 0) return;
+#ifdef _WIN32
+    shutdown(sock, SD_BOTH);
+#else
+    shutdown(sock, SHUT_RDWR);
+#endif
+}
 
 static int add_client(int s) {
     ws_lock();
@@ -40,6 +85,9 @@ static int add_client(int s) {
             ws_clients[i].topic[0] = '\0';
             ws_clients[i].session_id[0] = '\0';
             ws_clients[i].last_sent_id = 0;
+            ws_clients[i].out_head = NULL;
+            ws_clients[i].out_tail = NULL;
+            ws_clients[i].out_count = 0;
             ws_count++;
             ws_unlock();
             return 0;
@@ -53,13 +101,21 @@ static void remove_client_socket(int s) {
     ws_lock();
     for (int i = 0; i < MAX_WS_CLIENTS; ++i) {
         if (ws_clients[i].sock == s) {
-            ws_clients[i].sock = -1;
-            ws_clients[i].topic[0] = '\0';
-            ws_count--;
+            ws_reset_client_locked(i);
             break;
         }
     }
     ws_unlock();
+}
+
+static int ws_send_all(int s, const unsigned char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(s, (const char*)data + sent, (int)(len - sent), 0);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
 }
 
 static int send_ws_frame_opcode(int s, int opcode, const unsigned char* data, size_t len) {
@@ -84,9 +140,9 @@ static int send_ws_frame_opcode(int s, int opcode, const unsigned char* data, si
         header_len = 10;
     }
 
-    if (send(s, (const char*)header, (int)header_len, 0) != (int)header_len)
+    if (ws_send_all(s, header, header_len) != 0)
         return -1;
-    if (len && send(s, (const char*)data, (int)len, 0) != (int)len)
+    if (len && ws_send_all(s, data, len) != 0)
         return -1;
 
     return 0;
@@ -138,11 +194,86 @@ static void ws_update_topic(int c, const char* msg, char* out_topic, size_t out_
     }
 }
 
+static int ws_enqueue_locked(int index, const char* msg, size_t len) {
+    ws_client_t* client = &ws_clients[index];
+    if (!msg) return 0;
+    if (client->out_count >= MAX_WS_QUEUE) return -1;
+    ws_out_msg_t* node = malloc(sizeof(*node));
+    if (!node) return -1;
+    node->data = malloc(len + 1);
+    if (!node->data) {
+        free(node);
+        return -1;
+    }
+    memcpy(node->data, msg, len);
+    node->data[len] = '\0';
+    node->len = len;
+    node->next = NULL;
+    if (client->out_tail) client->out_tail->next = node;
+    else client->out_head = node;
+    client->out_tail = node;
+    client->out_count++;
+    return 0;
+}
+
 static void ws_send_text_direct(int c, const char* msg) {
     if (!msg) return;
+    int kill = -1;
     ws_lock();
-    send_ws_frame_opcode(c, 0x1, (const unsigned char*)msg, strlen(msg));
+    for (int i = 0; i < MAX_WS_CLIENTS; ++i) {
+        if (ws_clients[i].sock == c) {
+            if (ws_enqueue_locked(i, msg, strlen(msg)) != 0) {
+                kill = c;
+                ws_reset_client_locked(i);
+            }
+            break;
+        }
+    }
     ws_unlock();
+    if (kill >= 0) ws_kill_socket(kill);
+}
+
+static void* websocket_writer_thread(void* arg) {
+    (void)arg;
+    while (atomic_load(&ws_writer_running)) {
+        ws_out_msg_t* job = NULL;
+        int sock = -1;
+        ws_lock();
+        for (int i = 0; i < MAX_WS_CLIENTS; ++i) {
+            ws_client_t* client = &ws_clients[i];
+            if (client->sock != -1 && client->out_head) {
+                job = client->out_head;
+                client->out_head = job->next;
+                if (!client->out_head) client->out_tail = NULL;
+                client->out_count--;
+                sock = client->sock;
+                break;
+            }
+        }
+        ws_unlock();
+
+        if (!job) {
+            platform_sleep_ms(5);
+            continue;
+        }
+        if (send_ws_frame_opcode(sock, 0x1, (const unsigned char*)job->data, job->len) != 0) {
+            int kill = -1;
+            ws_lock();
+            for (int i = 0; i < MAX_WS_CLIENTS; ++i) {
+                if (ws_clients[i].sock == sock) {
+                    kill = sock;
+                    ws_reset_client_locked(i);
+                    break;
+                }
+            }
+            ws_unlock();
+            if (kill >= 0) ws_kill_socket(kill);
+        }
+        free(job->data);
+        free(job);
+    }
+    atomic_store(&ws_writer_done, 1);
+    return NULL;
 }
 
 static void ws_send_thumb_message(int c, const char* media_url, const char* gallery, const char* safe_dir, const char* thumb_name) {
@@ -497,10 +628,21 @@ int websocket_init(void) {
     for (int i = 0; i < MAX_WS_CLIENTS; ++i) {
         ws_clients[i].sock = -1;
         ws_clients[i].topic[0] = '\0';
+        ws_clients[i].session_id[0] = '\0';
+        ws_clients[i].out_head = NULL;
+        ws_clients[i].out_tail = NULL;
+        ws_clients[i].out_count = 0;
     }
     ws_count = 0;
     thread_mutex_init(&ws_mutex);
     session_store_init();
+    atomic_store(&ws_writer_done, 0);
+    atomic_store(&ws_writer_running, 1);
+    if (thread_create_detached(websocket_writer_thread, NULL) != 0) {
+        LOG_ERROR("Failed to start WebSocket writer thread");
+        atomic_store(&ws_writer_running, 0);
+        atomic_store(&ws_writer_done, 1);
+    }
     return 0;
 }
 
@@ -586,6 +728,19 @@ int websocket_register_socket(int client_socket, char* request_headers) {
         return 0;
     }
     platform_clear_socket_timeouts(client_socket);
+#ifdef _WIN32
+    {
+        DWORD send_timeout = 5000;
+        setsockopt(client_socket, SOL_SOCKET, SO_SNDTIMEO, (const char*)&send_timeout, sizeof(send_timeout));
+    }
+#else
+    {
+        struct timeval send_timeout;
+        send_timeout.tv_sec = 5;
+        send_timeout.tv_usec = 0;
+        setsockopt(client_socket, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+    }
+#endif
 
     LOG_DEBUG("WebSocket handshake accepted, client_socket=%d", client_socket);
 
@@ -609,13 +764,29 @@ int websocket_register_socket(int client_socket, char* request_headers) {
     p = json_str(p, "message", "connected", &rem);
     if (session && session[0]) p = json_str(p, "session", session, &rem);
     p = json_objClose(p, &rem);
-    ws_lock();
-    send_ws_frame_opcode(client_socket, 0x1, (const unsigned char*)jb, p - jb);
-    ws_unlock();
+    if (p >= jb && p < jb + sizeof(jb)) *p = '\0';
+    ws_send_text_direct(client_socket, jb);
 
     if (session) free(session);
 
     return 1;
+}
+
+static int ws_topic_matches(const char* topic, const char* client_topic) {
+    if (!topic || !topic[0] || !client_topic || !client_topic[0]) return 1;
+    char normalized[2][PATH_MAX];
+    const char* sources[2] = { topic, client_topic };
+    for (int k = 0; k < 2; ++k) {
+        const char* src = sources[k];
+        while (*src == '/' || *src == '\\') src++;
+        size_t len = strlen(src);
+        while (len > 0 && (src[len - 1] == '/' || src[len - 1] == '\\')) len--;
+        if (len >= sizeof(normalized[k])) len = sizeof(normalized[k]) - 1;
+        for (size_t i = 0; i < len; ++i)
+            normalized[k][i] = (src[i] == '\\') ? '/' : src[i];
+        normalized[k][len] = '\0';
+    }
+    return ascii_stricmp(normalized[0], normalized[1]) == 0;
 }
 
 void websocket_broadcast_topic(const char* topic, const char* msg) {
@@ -660,48 +831,47 @@ void websocket_broadcast_topic(const char* topic, const char* msg) {
 
     if (len == 0) len = strlen(s);
 
+    int kill[MAX_WS_CLIENTS];
+    int kill_count = 0;
+
     ws_lock();
 
     for (int i = 0; i < MAX_WS_CLIENTS; ++i) {
         int sock = ws_clients[i].sock;
         if (sock == -1) continue;
-        if (topic && topic[0] && ws_clients[i].topic[0]) {
-            size_t topic_len = strlen(topic);
-            size_t client_len = strlen(ws_clients[i].topic);
-            if (topic_len != client_len || strncmp(ws_clients[i].topic, topic, topic_len) != 0) continue;
-        }
+        if (!ws_topic_matches(topic, ws_clients[i].topic)) continue;
 
 
         if (ws_clients[i].last_sent_id >= id) continue;
 
-        if (send_ws_frame_opcode(sock, 0x1, (const unsigned char*)s, len) != 0) {
-            SOCKET_CLOSE(sock);
-            ws_clients[i].sock = -1;
-            ws_clients[i].topic[0] = '\0';
-            ws_clients[i].session_id[0] = '\0';
-            ws_clients[i].last_sent_id = 0;
-            ws_count--;
+        if (ws_enqueue_locked(i, s, len) != 0) {
+            if (kill_count < MAX_WS_CLIENTS) kill[kill_count++] = sock;
+            ws_reset_client_locked(i);
+            continue;
         }
-        else {
-            ws_clients[i].last_sent_id = id;
-            if (ws_clients[i].session_id[0]) session_set_last(ws_clients[i].session_id, id);
-        }
+        ws_clients[i].last_sent_id = id;
+        if (ws_clients[i].session_id[0]) session_set_last(ws_clients[i].session_id, id);
     }
 
     ws_unlock();
+
+    for (int i = 0; i < kill_count; ++i) ws_kill_socket(kill[i]);
 }
 void websocket_broadcast(const char* msg) {
     websocket_broadcast_topic(NULL, msg);
 }
 
 void websocket_shutdown(void) {
+    atomic_store(&ws_writer_running, 0);
+    for (int i = 0; i < 300 && !atomic_load(&ws_writer_done); ++i) {
+        platform_sleep_ms(20);
+    }
     ws_lock();
     for (int i = 0; i < MAX_WS_CLIENTS; ++i) {
         int s = ws_clients[i].sock;
         if (s != -1) {
+            ws_reset_client_locked(i);
             SOCKET_CLOSE(s);
-            ws_clients[i].sock = -1;
-            ws_clients[i].topic[0] = '\0';
         }
     }
     ws_count = 0;

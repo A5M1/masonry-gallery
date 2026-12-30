@@ -162,6 +162,7 @@ typedef struct async_op {
 struct thumbdb_instance {
     char db_path[PATH_MAX];
     rh_table_t* rh_tbl;
+    rh_table_t* tombstone_tbl;
     dir_table_t dir_table;
     index_table_t index_table;
     file_header_t file_header;
@@ -282,6 +283,7 @@ static void thumbdb_release_instance(thumbdb_instance_t* inst) {
     inst->async_worker_running = 0;
     platform_sleep_ms(100);
     if (inst->rh_tbl) rh_destroy(inst->rh_tbl);
+    if (inst->tombstone_tbl) rh_destroy(inst->tombstone_tbl);
     if (inst->tx_snapshot) rh_destroy(inst->tx_snapshot);
     for (size_t i = 0; i < inst->dir_table.count; i++) free(inst->dir_table.dirs[i]);
     free(inst->dir_table.dirs);
@@ -814,7 +816,6 @@ static int read_record(thumbdb_instance_t* inst, FILE* f, record_t* rec, int is_
                 free(rec->filename); rec->filename = NULL; free(rec->dir_indexes); rec->dir_indexes = NULL; return -1;
             }
             rec->filename[maybe_strlen] = '\0';
-C
         } else {
             fseek(f, before_strlen, SEEK_SET);
             rec->filename = malloc(32);
@@ -1329,6 +1330,8 @@ thumbdb_instance_t* thumbdb_open_for_dir(const char* db_full_path) {
 
     inst->rh_tbl = rh_create(INITIAL_BUCKETS_BITS);
     if (!inst->rh_tbl) { thread_mutex_unlock(&inst->mutex); thumbdb_release_instance(inst); return NULL; }
+    inst->tombstone_tbl = rh_create(INITIAL_BUCKETS_BITS);
+    if (!inst->tombstone_tbl) { rh_destroy(inst->rh_tbl); inst->rh_tbl = NULL; thread_mutex_unlock(&inst->mutex); thumbdb_release_instance(inst); return NULL; }
 
     FILE* f_check = platform_fopen(inst->db_path, "rb");
     if (!f_check) {
@@ -1365,6 +1368,7 @@ void thumbdb_close(thumbdb_instance_t* inst) {
     if (!inst) return;
     thread_mutex_lock(&inst->mutex);
     if (inst->rh_tbl) { rh_destroy(inst->rh_tbl); inst->rh_tbl = NULL; }
+    if (inst->tombstone_tbl) { rh_destroy(inst->tombstone_tbl); inst->tombstone_tbl = NULL; }
     for (size_t i = 0; i < inst->dir_table.count; i++) free(inst->dir_table.dirs[i]);
     free(inst->dir_table.dirs); inst->dir_table.dirs = NULL;
     inst->dir_table.count = 0; inst->dir_table.capacity = 0;
@@ -1491,6 +1495,7 @@ int thumbdb_set(thumbdb_instance_t* inst, const char* key, const char* value) {
         free_record(&rec);
     }
     int ret = rh_insert(inst->rh_tbl, key, strlen(key), (const unsigned char*)value, strlen(value) + 1);
+    if (inst->tombstone_tbl) rh_remove(inst->tombstone_tbl, key, strlen(key));
     thread_mutex_unlock(&inst->mutex);
     return ret;
 }
@@ -1507,9 +1512,16 @@ int thumbdb_get(thumbdb_instance_t* inst, const char* key, char* buf, size_t buf
 
 int thumbdb_delete(thumbdb_instance_t* inst, const char* key) {
     if (!inst || !inst->rh_tbl || !key) return -1;
+    int numeric_key = 0;
+    {
+        char* endptr = NULL;
+        strtoull(key, &endptr, 10);
+        numeric_key = (endptr != key && *endptr == '\0');
+    }
     thread_mutex_lock(&inst->mutex);
     int ret = -1;
-    if (!inst->tx_active) {
+    int was_tx_active = inst->tx_active;
+    if (!was_tx_active && numeric_key) {
         FILE* f = platform_fopen(inst->db_path, "ab");
         if (f) {
             if (fputc(MV_OPCODES.delete_op, f) != EOF && write_varint(f, strtoull(key, NULL, 10)) == 0 &&
@@ -1519,9 +1531,47 @@ int thumbdb_delete(thumbdb_instance_t* inst, const char* key) {
             fclose(f);
         }
     }
+    if (inst->tombstone_tbl) {
+        const unsigned char marker = 1;
+        rh_insert(inst->tombstone_tbl, key, strlen(key), &marker, sizeof(marker));
+    }
     if (rh_remove(inst->rh_tbl, key, strlen(key)) == 0) ret = 0;
     thread_mutex_unlock(&inst->mutex);
+    if (!was_tx_active && !numeric_key) {
+         The delete opcode can only encode numeric keys; rewrite the map so
+         * the removal survives a restart. */
+        if (thumbdb_compact(inst) == 0) ret = 0;
+    }
     return ret;
+}
+
+int thumbdb_tombstone(thumbdb_instance_t* inst, const char* key) {
+    return thumbdb_delete(inst, key);
+}
+
+int thumbdb_is_tombstoned(thumbdb_instance_t* inst, const char* key) {
+    if (!inst || !inst->tombstone_tbl || !key) return -1;
+    thread_mutex_lock(&inst->mutex);
+    unsigned char* val = NULL; size_t val_len = 0;
+    int found = rh_find(inst->tombstone_tbl, key, strlen(key), &val, &val_len);
+    thread_mutex_unlock(&inst->mutex);
+    return found == 0 ? 1 : 0;
+}
+
+static int count_entry_cb(const char* key, const unsigned char* val, size_t val_len, void* ctx) {
+    (void)key; (void)val; (void)val_len;
+    int* count = (int*)ctx;
+    if (count) (*count)++;
+    return 0;
+}
+
+int thumbdb_tombstone_count(thumbdb_instance_t* inst) {
+    if (!inst || !inst->tombstone_tbl) return -1;
+    thread_mutex_lock(&inst->mutex);
+    int count = 0;
+    rh_iterate(inst->tombstone_tbl, count_entry_cb, &count);
+    thread_mutex_unlock(&inst->mutex);
+    return count;
 }
 
 void thumbdb_iterate(thumbdb_instance_t* inst, void (*cb)(const char* key, const char* value, void* ctx), void* ctx) {
@@ -1559,11 +1609,13 @@ char* thumbdb_get_record_detail(thumbdb_instance_t* inst, const char* key) {
             char* result = malloc(8192);
             if (!result) { free_record(&rec); fclose(f); thread_mutex_unlock(&inst->mutex); return NULL; }
             char hash_str[64] = ""; if (rec.hash_len > 0) { char* hp = hash_str; for (size_t i = 0; i < rec.hash_len && i < 16; i++) hp += snprintf(hp, sizeof(hash_str) - (hp - hash_str), "%02x", rec.hash[i]); }
+            char perceptual_str[32] = ""; if (rec.perceptual_hash_valid) { char* pp = perceptual_str; for (size_t i = 0; i < 8; i++) pp += snprintf(pp, sizeof(perceptual_str) - (pp - perceptual_str), "%02x", rec.perceptual_hash[i]); }
+            char dir_indexes_str[512] = ""; { size_t dp = 0; for (size_t i = 0; i < rec.dir_count && dp < sizeof(dir_indexes_str); i++) dp += snprintf(dir_indexes_str + dp, sizeof(dir_indexes_str) - dp, "%s%u", i ? "," : "", rec.dir_indexes ? rec.dir_indexes[i] : 0); }
             const char* type_str = "unknown";
             switch (rec.meta.type) { case MEDIA_JPG: type_str = "JPG"; break; case MEDIA_PNG: type_str = "PNG"; break; case MEDIA_GIF: type_str = "GIF"; break; case MEDIA_WEBP: type_str = "WEBP"; break; case MEDIA_MP4: type_str = "MP4"; break; case MEDIA_WEBM: type_str = "WEBM"; break; }
             const char* hash_mode_str = "unknown";
             switch (rec.meta.hash_mode) { case HASH_FULL_MD5: hash_mode_str = "FULL_MD5"; break; case HASH_HALF_MD5: hash_mode_str = "HALF_MD5"; break; case HASH_RIPEMD128: hash_mode_str = "RIPEMD128"; break; case HASH_NONE: hash_mode_str = "NONE"; break; }
-            snprintf(result, 8192, "{\"record_seq\":%llu,\"timestamp\":%llu,\"media_type\":\"%s\",\"animated\":%s,\"thumb_mode\":%d,\"hash_mode\":\"%s\",\"hash\":\"%s\",\"dir_count\":%zu,\"width\":%u,\"height\":%u,\"duration\":%u,\"crc32\":%u,\"orientation\":%u,\"gps_lat\":%.6f,\"gps_lon\":%.6f}", (unsigned long long)rec.record_sequence, (unsigned long long)rec.timestamp, type_str, rec.meta.animated ? "true" : "false", rec.meta.thumb_mode, hash_mode_str, hash_str, rec.dir_count, rec.width, rec.height, rec.duration, rec.crc32, rec.orientation, rec.gps_lat, rec.gps_lon);
+            snprintf(result, 8192, "{\"record_seq\":%llu,\"timestamp\":%llu,\"media_type\":\"%s\",\"animated\":%s,\"thumb_mode\":%d,\"hash_mode\":\"%s\",\"hash\":\"%s\",\"dir_count\":%zu,\"dir_indexes\":[%s],\"width\":%u,\"height\":%u,\"duration\":%u,\"crc32\":%u,\"orientation\":%u,\"perceptual_hash\":\"%s\",\"perceptual_hash_valid\":%s,\"codec\":\"%s\",\"gps_lat\":%.6f,\"gps_lon\":%.6f}", (unsigned long long)rec.record_sequence, (unsigned long long)rec.timestamp, type_str, rec.meta.animated ? "true" : "false", rec.meta.thumb_mode, hash_mode_str, hash_str, rec.dir_count, dir_indexes_str, rec.width, rec.height, rec.duration, rec.crc32, rec.orientation, perceptual_str, rec.perceptual_hash_valid ? "true" : "false", rec.codec_info ? rec.codec_info : "", rec.gps_lat, rec.gps_lon);
             free_record(&rec); fclose(f); thread_mutex_unlock(&inst->mutex); return result;
         }
         free_record(&rec);
@@ -1693,6 +1745,81 @@ int thumbdb_compact(thumbdb_instance_t* inst) {
     inst->last_filename_value = 0; inst->last_timestamp_value = inst->file_header.base_timestamp; inst->current_record_seq = 0;
     thread_mutex_unlock(&inst->mutex);
     return 0;
+}
+
+typedef struct { char** keys; size_t count; size_t cap; } missing_media_ctx_t;
+
+static int extract_media_path(const unsigned char* value, size_t value_len, char* out, size_t out_len) {
+    if (!value || value_len == 0 || out_len == 0) return -1;
+    size_t len = 0;
+    while (len < value_len && value[len] != '\0') len++;
+    const char* text = (const char*)value;
+    const char* media = text;
+    for (size_t i = 0; i < len; ++i) {
+        if (text[i] == ';') media = text + i + 1;
+    }
+    size_t media_len = (size_t)((text + len) - media);
+    if (media_len == 0 || media_len >= out_len) return -1;
+    memcpy(out, media, media_len);
+    out[media_len] = '\0';
+    return 0;
+}
+
+static int media_parent_dir(const char* media_path, char* out, size_t out_len) {
+    const char* last = NULL;
+    for (const char* p = media_path; *p; ++p) {
+        if (*p == '/' || *p == '\\') last = p;
+    }
+    if (!last) return -1;
+    size_t len = (size_t)(last - media_path);
+    if (len == 0 || len >= out_len) return -1;
+    memcpy(out, media_path, len);
+    out[len] = '\0';
+    return 0;
+}
+
+static int collect_missing_media_cb(const char* key, const unsigned char* value, size_t value_len, void* user_data) {
+    missing_media_ctx_t* ctx = (missing_media_ctx_t*)user_data;
+    char media[PATH_MAX];
+    if (extract_media_path(value, value_len, media, sizeof(media)) != 0) return 0;
+    if (is_file(media)) return 0;
+    char parent[PATH_MAX];
+    if (media_parent_dir(media, parent, sizeof(parent)) != 0) return 0;
+    if (!is_dir(parent)) return 0;
+    if (ctx->count + 1 > ctx->cap) {
+        size_t next_cap = ctx->cap ? ctx->cap * 2 : 64;
+        char** next = realloc(ctx->keys, next_cap * sizeof(char*));
+        if (!next) return 0;
+        ctx->keys = next;
+        ctx->cap = next_cap;
+    }
+    ctx->keys[ctx->count] = strdup(key);
+    if (ctx->keys[ctx->count]) ctx->count++;
+    return 0;
+}
+
+int thumbdb_sweep_missing_media(thumbdb_instance_t* inst) {
+    if (!inst || !inst->rh_tbl) return -1;
+    thread_mutex_lock(&inst->mutex);
+    missing_media_ctx_t ctx = {0};
+    rh_iterate(inst->rh_tbl, collect_missing_media_cb, &ctx);
+    int removed = 0;
+    for (size_t i = 0; i < ctx.count; ++i) {
+        const char* key = ctx.keys[i];
+        if (inst->tombstone_tbl) {
+            const unsigned char marker = 1;
+            rh_insert(inst->tombstone_tbl, key, strlen(key), &marker, sizeof(marker));
+        }
+        if (rh_remove(inst->rh_tbl, key, strlen(key)) == 0) removed++;
+        free(ctx.keys[i]);
+    }
+    free(ctx.keys);
+    thread_mutex_unlock(&inst->mutex);
+    if (removed > 0) {
+        LOG_INFO("thumbdb_sweep_missing_media: tombstoned %d stale records", removed);
+        thumbdb_compact(inst);
+    }
+    return removed;
 }
 
 int thumbdb_sweep_orphans(thumbdb_instance_t* inst) {

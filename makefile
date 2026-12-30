@@ -84,7 +84,7 @@ $(BUILD_DIR)/$1
 endef
 
 SRCS=$(shell find $(SRC_DIR) -name '*.c')
-RUST_LIB_WIN=$(RUST_DIR)/target/release/libgalleria.dll.a
+RUST_LIB_WIN=$(shell if [ -f "$(RUST_DIR)/target/release/libgalleria.dll.a" ]; then echo "$(RUST_DIR)/target/release/libgalleria.dll.a"; else echo "$(RUST_DIR)/target/release/galleria.dll.lib"; fi)
 RUST_DLL_WIN=$(RUST_DIR)/target/release/galleria.dll
 RUST_LIB_LINUX=$(RUST_DIR)/target/release/libgalleria.so
 
@@ -189,17 +189,19 @@ rust-debug: rust-lib
 	@cp $(RUST_DIR)/target/debug/galleria-view$(EXE) $(EXEC_RUST_DEBUG) 2>/dev/null || true
 	@$(MAKE) copy-assets
 
-tdb-editor:
+tdb-editor: rust-lib
 	@echo "[Cargo] Building TDB editor release..."
 	@cd $(RUST_DIR) && cargo build --release -p tdb-editor
 	@mkdir -p $(DIST_DIR)
 	@cp $(RUST_DIR)/target/release/tdb-editor$(EXE) $(EXEC_TDB_EDITOR) 2>/dev/null || true
+	@if [ -f "$(RUST_DLL_WIN)" ]; then cp $(RUST_DLL_WIN) $(DIST_DIR)/; fi
 
-tdb-editor-debug:
+tdb-editor-debug: rust-lib
 	@echo "[Cargo] Building TDB editor debug..."
 	@cd $(RUST_DIR) && cargo build -p tdb-editor
 	@mkdir -p $(DIST_DIR)
 	@cp $(RUST_DIR)/target/debug/tdb-editor$(EXE) $(EXEC_TDB_EDITOR_DEBUG) 2>/dev/null || true
+	@if [ -f "$(RUST_DLL_WIN)" ]; then cp $(RUST_DLL_WIN) $(DIST_DIR)/; fi
 
 # ======================================================
 # Helpers and meta targets

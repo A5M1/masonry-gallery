@@ -28,6 +28,14 @@ pub struct DbRecord {
 
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn galleria_free(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        free(ptr);
+    }
 }
 
 unsafe fn string_from_ptr(ptr: *const c_char) -> Option<String> {
@@ -389,6 +397,55 @@ pub unsafe extern "C" fn thumbdb_delete(inst: *mut ThumbDb, key: *const c_char) 
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn thumbdb_tombstone(inst: *mut ThumbDb, key: *const c_char) -> c_int {
+    let Some(db) = db_ref(inst) else {
+        return -1;
+    };
+    let Some(key) = string_from_ptr(key) else {
+        return -1;
+    };
+    match db.tombstone(&key) {
+        Ok(true) => DB_OK,
+        Ok(false) => DB_NOT_FOUND,
+        Err(_) => DB_ERROR,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thumbdb_is_tombstoned(inst: *mut ThumbDb, key: *const c_char) -> c_int {
+    let Some(db) = db_ref(inst) else {
+        return -1;
+    };
+    let Some(key) = string_from_ptr(key) else {
+        return -1;
+    };
+    if db.is_tombstoned(&key) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thumbdb_tombstone_count(inst: *mut ThumbDb) -> c_int {
+    let Some(db) = db_ref(inst) else {
+        return -1;
+    };
+    db.tombstone_count() as c_int
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thumbdb_sweep_missing_media(inst: *mut ThumbDb) -> c_int {
+    let Some(db) = db_ref(inst) else {
+        return -1;
+    };
+    match db.sweep_missing_media() {
+        Ok(removed) => removed as c_int,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn thumbdb_iterate(
     inst: *mut ThumbDb,
     callback: Option<extern "C" fn(*const c_char, *const c_char, *mut c_void)>,
@@ -587,6 +644,33 @@ pub unsafe extern "C" fn thumbdb_verify_records(inst: *mut ThumbDb) -> c_int {
             } else {
                 0
             }
+        }
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn thumbdb_verify_records_ex(
+    inst: *mut ThumbDb,
+    total: *mut usize,
+    valid: *mut usize,
+    missing: *mut usize,
+) -> c_int {
+    let Some(db) = db_ref(inst) else {
+        return -1;
+    };
+    match db.verify_records() {
+        Ok((record_count, valid_count, missing_count)) => {
+            if !total.is_null() {
+                *total = record_count;
+            }
+            if !valid.is_null() {
+                *valid = valid_count;
+            }
+            if !missing.is_null() {
+                *missing = missing_count;
+            }
+            0
         }
         Err(_) => -1,
     }

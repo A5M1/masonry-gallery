@@ -101,7 +101,10 @@ static int wal_read_entry(const char* chunk_path, char* key, size_t key_len, cha
     return 0;
 }
 
-static void process_wal_chunks(const char* per_thumbs_root) {
+static thread_mutex_t wal_process_mutex;
+static atomic_flag wal_process_mutex_once = ATOMIC_FLAG_INIT;
+
+static void process_wal_chunks_impl(const char* per_thumbs_root) {
     if (!per_thumbs_root) return;
     char wal_dir[PATH_MAX];
     wal_dir[0] = '\0';
@@ -219,6 +222,15 @@ static void process_wal_chunks(const char* per_thumbs_root) {
 
     for (size_t ik = 0; ik < map_count; ++ik) { free(map_keys[ik]); free(map_paths[ik]); }
     free(map_keys); free(map_paths); free(map_mtimes);
+}
+
+static void process_wal_chunks(const char* per_thumbs_root) {
+    if (!per_thumbs_root) return;
+    if (!atomic_flag_test_and_set(&wal_process_mutex_once))
+        thread_mutex_init(&wal_process_mutex);
+    thread_mutex_lock(&wal_process_mutex);
+    process_wal_chunks_impl(per_thumbs_root);
+    thread_mutex_unlock(&wal_process_mutex);
 }
 
 static int execute_command_with_limits(const char* cmd, const char* out_log, int timeout, int uses_ffmpeg) {
@@ -1063,6 +1075,35 @@ static void remove_watcher_node(const char* dir) {
     }
     thread_mutex_unlock(&watcher_mutex);
 }
+static int sweep_deleted_media_records(const char* dir) {
+    if (!dir || !is_dir(dir)) return 0;
+    char dir_real[PATH_MAX];
+    const char* dir_used = dir;
+    if (real_path(dir, dir_real)) dir_used = dir_real;
+    char thumbs_root[PATH_MAX];
+    get_thumbs_root(thumbs_root, sizeof(thumbs_root));
+    char safe_dir_name[PATH_MAX];
+    make_safe_dir_name_from(dir_used, safe_dir_name, sizeof(safe_dir_name));
+    char thumbs_path[PATH_MAX];
+    snprintf(thumbs_path, sizeof(thumbs_path), "%s" DIR_SEP_STR "%s", thumbs_root, safe_dir_name);
+    if (!is_dir(thumbs_path)) return 0;
+    char per_db[PATH_MAX];
+    snprintf(per_db, sizeof(per_db), "%s" DIR_SEP_STR "thumbs.tdb", thumbs_path);
+    thumbdb_instance_t* tdb = thumbdb_find_instance(per_db);
+    if (!tdb) tdb = thumbdb_open_for_dir(per_db);
+    if (!tdb) {
+        LOG_WARN("sweep_deleted_media_records: could not open DB %s", per_db);
+        return 0;
+    }
+    int removed = thumbdb_sweep_missing_media(tdb);
+    if (removed > 0) {
+        LOG_INFO("sweep_deleted_media_records: tombstoned %d stale record(s) for %s", removed, dir);
+        thumbdb_sweep_orphans(tdb);
+        thumbdb_compact(tdb);
+    }
+    return removed;
+}
+
 static void thumb_watcher_cb(const char* dir) {
     if (!dir) return;
     thread_mutex_lock(&watcher_mutex);
@@ -1130,6 +1171,8 @@ static void thumb_watcher_cb(const char* dir) {
             }
             dir_close(&tit);
         }
+
+        sweep_deleted_media_records(dir);
 
         diriter it;
         if (dir_open(&it, dir)) {
@@ -1275,29 +1318,9 @@ static void* thumb_maintenance_thread(void* args) {
             snprintf(per_thumbs_root, sizeof(per_thumbs_root), "%s" DIR_SEP_STR "%s", thumbs_root, safe_dir_name);
             if (!is_dir(per_thumbs_root)) platform_make_dir(per_thumbs_root);
 
-            diriter it;
-            if (!dir_open(&it, gallery)) {
-                continue;
-            }
-
-            const char* mname;
-            while ((mname = dir_next(&it))) {
-                if (!strcmp(mname, ".") || !strcmp(mname, "..") || !strcmp(mname, "thumbs")) continue;
-
-                char media_full[PATH_MAX];
-                path_join(media_full, gallery, mname);
-                if (!is_file(media_full)) continue;
-                if (!(has_ext(mname, IMAGE_EXTS) || has_ext(mname, VIDEO_EXTS))) continue;
-
-                char small_rel[PATH_MAX], large_rel[PATH_MAX];
-                get_thumb_rel_names(media_full, mname, small_rel, sizeof(small_rel), large_rel, sizeof(large_rel));
-
-                char desired_small[PATH_MAX], desired_large[PATH_MAX];
-                snprintf(desired_small, sizeof(desired_small), "%s" DIR_SEP_STR "%s", per_thumbs_root, small_rel);
-                snprintf(desired_large, sizeof(desired_large), "%s" DIR_SEP_STR "%s", per_thumbs_root, large_rel);
-            }
-
-            dir_close(&it);
+            sweep_deleted_media_records(gallery);
+            clean_orphan_thumbs(gallery, NULL);
+            start_background_thumb_generation(gallery);
         }
 
         {
@@ -1518,6 +1541,9 @@ void run_thumb_generation(const char* dir) {
     clean_orphan_thumbs(dir_used, &prog);
     LOG_DEBUG("run_thumb_generation: clean_orphan_thumbs completed");
 
+    sweep_deleted_media_records(dir_used);
+    LOG_DEBUG("run_thumb_generation: sweep_deleted_media_records completed");
+
     print_skips(&prog);
     LOG_DEBUG("run_thumb_generation: print_skips completed");
 
@@ -1595,11 +1621,35 @@ bool check_thumb_exists(const char* media_path, char* thumb_path, size_t thumb_p
     {
         char per_db[PATH_MAX]; snprintf(per_db, sizeof(per_db), "%s" DIR_SEP_STR "thumbs.tdb", per_thumbs_root);
         thumbdb_instance_t* tdb = thumbdb_find_instance(per_db);
-        if (tdb && thumbdb_find_for_media(tdb, media_path, found_key, sizeof(found_key)) == 0) {
-            if (thumb_path_len > 0) {
-                snprintf(thumb_path, thumb_path_len, "%s", found_key);
+        if (tdb && thumbdb_find_for_media(tdb, media_path, found_key, sizeof(found_key)) == 0 && found_key[0]) {
+            char candidate[PATH_MAX];
+            static const char* const small_suffixes[] = { "-small.jpg", "-small.webp" };
+            static const char* const large_suffixes[] = { "-large.jpg", "-large.webp" };
+            if (strstr(found_key, "-small.") || strstr(found_key, "-large.")) {
+                if (thumb_path_len > 0)
+                    snprintf(thumb_path, thumb_path_len, "%s", found_key);
+                return true;
             }
-            return true;
+            for (size_t si = 0; si < sizeof(small_suffixes) / sizeof(small_suffixes[0]); ++si) {
+                snprintf(candidate, sizeof(candidate), "%s%s", found_key, small_suffixes[si]);
+                char candidate_fs[PATH_MAX];
+                snprintf(candidate_fs, sizeof(candidate_fs), "%s" DIR_SEP_STR "%s", per_thumbs_root, candidate);
+                if (is_file(candidate_fs)) {
+                    if (thumb_path_len > 0)
+                        snprintf(thumb_path, thumb_path_len, "%s", candidate);
+                    return true;
+                }
+            }
+            for (size_t li = 0; li < sizeof(large_suffixes) / sizeof(large_suffixes[0]); ++li) {
+                snprintf(candidate, sizeof(candidate), "%s%s", found_key, large_suffixes[li]);
+                char candidate_fs[PATH_MAX];
+                snprintf(candidate_fs, sizeof(candidate_fs), "%s" DIR_SEP_STR "%s", per_thumbs_root, candidate);
+                if (is_file(candidate_fs)) {
+                    if (thumb_path_len > 0)
+                        snprintf(thumb_path, thumb_path_len, "%s", candidate);
+                    return true;
+                }
+            }
         }
     }
 

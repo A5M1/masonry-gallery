@@ -1176,106 +1176,6 @@ void handle_api_list_folders(int c, bool keep_alive) {
 	send(c, buf, (int)(ptr - buf), 0);
 	free(buf);
 }
-void handle_legacy_folders(int c, bool keep_alive) {
-	LOG_DEBUG("handle_legacy_folders requested");
-	const int STACK_INIT = 64; const int SUBDIR_INIT = 32; const int STACK_GROW = 64;
-	{
-		char* mc = mc_get("legacy_folders");
-		if (mc) {
-			send_header(c, 200, "OK", "application/json; charset=utf-8", (long)strlen(mc), NULL, 0, keep_alive);
-			send(c, mc, (int)strlen(mc), 0);
-			mc_free(mc);
-			return;
-		}
-	}
-	char** stack = malloc(STACK_INIT * sizeof(char*));
-	if (!stack) { send_text(c, 500, "Internal Server Error", "Memory error", keep_alive); return; }
-	int sp = 0, stack_cap = STACK_INIT;
-	stack[sp++] = strdup(BASE_DIR);
-
-	size_t cap = 1024; char* out = malloc(cap); if (!out) { free(stack); send_text(c, 500, "Internal Server Error", "Memory error", keep_alive); return; }
-	size_t used = 0; out[used++] = '[';
-	int first = 1;
-
-	while (sp > 0) {
-		char* d = stack[--sp];
-		char nog[PATH_MAX]; path_join(nog, d, ".nogallery"); if (is_file(nog)) { free(d); continue; }
-
-		diriter it; if (!dir_open(&it, d)) { free(d); continue; }
-		const char* name; int has_media = 0;
-		char** subdirs = malloc(SUBDIR_INIT * sizeof(char*));
-		if (!subdirs) {
-			LOG_ERROR("Failed to allocate subdirs array");
-			free(d);
-			continue;
-		}
-		int subcap = SUBDIR_INIT, subcnt = 0;
-		while ((name = dir_next(&it))) {
-			if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
-			char full[PATH_MAX]; path_join(full, d, name);
-			if (is_file(full)) {
-				if (has_ext(name, IMAGE_EXTS) || has_ext(name, VIDEO_EXTS) || strcmp(name, ".fg") == 0) has_media = 1;
-			}
-			else if (is_dir(full)) {
-				if (subcnt >= subcap) {
-					subcap += STACK_GROW;
-					char** tmp = realloc(subdirs, subcap * sizeof(char*));
-					if (!tmp) break;
-					subdirs = tmp;
-				}
-				subdirs[subcnt++] = strdup(name);
-			}
-		}
-		dir_close(&it);
-
-		if (has_media) {
-			const char* rel = d + strlen(BASE_DIR);
-			while (*rel == '/' || *rel == '\\') rel++;
-			if (*rel) {
-				if (!first) { ensure_json_buf(&out, &cap, used, 2); out[used++] = ','; }
-				first = 0;
-				ensure_json_buf(&out, &cap, used, strlen(rel) + 4);
-				out[used++] = '"';
-				for (const char* p = rel; *p; ++p) { out[used++] = (*p == '\\') ? '/' : *p; }
-				out[used++] = '"';
-			}
-		}
-
-		for (int i = subcnt - 1; i >= 0; --i) {
-			if (sp >= stack_cap) {
-				stack_cap += STACK_GROW;
-				char** tmp = realloc(stack, stack_cap * sizeof(char*));
-				if (!tmp) break;
-				stack = tmp;
-			}
-			char* child = malloc(PATH_MAX);
-			if (!child) {
-				LOG_ERROR("Failed to allocate child path buffer");
-				break;
-			}
-			snprintf(child, PATH_MAX, "%s%s%s", d, DIR_SEP_STR, subdirs[i]);
-			normalize_path(child);
-			stack[sp++] = child;
-			free(subdirs[i]);
-		}
-		free(subdirs);
-		free(d);
-	}
-
-	ensure_json_buf(&out, &cap, used, 2);
-	out[used++] = ']';
-	out = realloc(out, used + 1);
-	if (out) {
-		out[used] = '\0';
-		mc_set_ex("legacy_folders", out, 60);
-		send_header(c, 200, "OK", "application/json; charset=utf-8", (long)used, NULL, 0, keep_alive);
-		send(c, out, (int)used, 0);
-		free(out);
-	} else {
-		send_text(c, 500, "Internal Server Error", "Out of memory", keep_alive);
-	}
-	free(stack);
-}
 void handle_legacy_files(int c, char* qs, bool keep_alive) {
 	char dirparam[PATH_MAX] = { 0 };
 
@@ -2400,7 +2300,6 @@ int handle_single_request(int c, char* headers, char* body, size_t headers_len, 
 		{ "/api/thumbdb/get", GET_QS, handle_api_thumbdb_get },
 		{ "/api/thumbdb/set", POST_BODY, handle_api_thumbdb_set },
 		{ "/api/thumbdb/delete", POST_BODY, handle_api_thumbdb_delete },
-		{ "/folders", GET_SIMPLE, handle_legacy_folders },
 		{ "/files", GET_QS, handle_legacy_files },
 		{ "/move", POST_BODY, handle_legacy_move },
 		{ "/addfolder", POST_BODY, handle_legacy_addfolder },

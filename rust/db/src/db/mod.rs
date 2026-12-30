@@ -28,6 +28,22 @@ const WAL_CHUNK_PREFIX: &str = "chunk-";
 
 static WAL_CHUNK_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 struct AsyncOp {
     key: String,
@@ -39,6 +55,7 @@ struct DbState {
     db_path: PathBuf,
     map: HashMap<String, String>,
     records: HashMap<String, Record>,
+    tombstones: HashMap<String, u64>,
     dir_table: Vec<String>,
     index_table: Vec<IndexEntry>,
     header: FileHeader,
@@ -48,6 +65,7 @@ struct DbState {
     tx_active: bool,
     tx_snapshot: Option<HashMap<String, String>>,
     tx_snapshot_records: Option<HashMap<String, Record>>,
+    tx_snapshot_tombstones: Option<HashMap<String, u64>>,
     db_inited: bool,
 }
 
@@ -57,6 +75,7 @@ impl DbState {
             db_path: path,
             map: HashMap::new(),
             records: HashMap::new(),
+            tombstones: HashMap::new(),
             dir_table: Vec::new(),
             index_table: Vec::new(),
             header: FileHeader::new(now_seconds(), 0),
@@ -66,6 +85,7 @@ impl DbState {
             tx_active: false,
             tx_snapshot: None,
             tx_snapshot_records: None,
+            tx_snapshot_tombstones: None,
             db_inited: false,
         }
     }
@@ -260,6 +280,7 @@ fn load_database(state: &mut DbState) -> io::Result<()> {
     state.dir_table = dir_table;
     state.map.clear();
     state.records.clear();
+    state.tombstones.clear();
     state.index_table.clear();
     state.delta = RecordDeltaState {
         last_filename_value: 0,
@@ -293,7 +314,7 @@ fn load_database(state: &mut DbState) -> io::Result<()> {
             OP_DELETE => {
                 reader.read_u8()?;
                 let filename_value = reader.read_varint()?;
-                let _timestamp = reader.read_varint()?;
+                let timestamp = reader.read_varint()?;
                 let end = reader.read_u8()?;
                 if end != OP_END {
                     return Err(invalid_data("invalid delete marker"));
@@ -301,6 +322,7 @@ fn load_database(state: &mut DbState) -> io::Result<()> {
                 let key = filename_value.to_string();
                 state.map.remove(&key);
                 state.records.remove(&key);
+                state.tombstones.insert(key, timestamp);
             }
             OP_CHUNK_MARKER => {
                 reader.read_u8()?;
@@ -571,6 +593,23 @@ fn write_map_to_disk(state: &mut DbState, rebuild_all: bool, with_index: bool) -
         new_records.insert(key.clone(), record);
     }
 
+    let mut tombstone_entries: Vec<(String, u64)> = state
+        .tombstones
+        .iter()
+        .filter(|(key, _)| parse_numeric_filename(key).is_some())
+        .map(|(key, timestamp)| (key.clone(), *timestamp))
+        .collect();
+    tombstone_entries.sort_by(|left, right| left.0.cmp(&right.0));
+    for (key, timestamp) in tombstone_entries {
+        let Some(value) = parse_numeric_filename(&key) else {
+            continue;
+        };
+        data.push(OP_DELETE);
+        put_varint(&mut data, value);
+        put_varint(&mut data, timestamp);
+        data.push(OP_END);
+    }
+
     if with_index {
         write_index_block(&mut data, &mut index_entries);
     }
@@ -590,6 +629,64 @@ fn write_map_to_disk(state: &mut DbState, rebuild_all: bool, with_index: bool) -
         Vec::new()
     };
     Ok(())
+}
+
+fn media_path_from_value(value: &str) -> &str {
+    match value.rfind(';') {
+        Some(index) if index + 1 < value.len() => &value[index + 1..],
+        _ => value,
+    }
+}
+
+fn media_is_missing(media_path: &str) -> bool {
+    if media_path.is_empty() {
+        return false;
+    }
+    let path = Path::new(media_path);
+    if path.is_file() {
+        return false;
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.is_dir(),
+        _ => false,
+    }
+}
+
+fn record_tombstones(state: &mut DbState, keys: &[String]) -> usize {
+    let timestamp = now_seconds();
+    let mut removed = 0usize;
+    for key in keys {
+        if state.map.remove(key).is_some() {
+            removed += 1;
+        }
+        state.records.remove(key);
+        state.tombstones.insert(key.clone(), timestamp);
+    }
+    removed
+}
+
+
+
+fn persist_deletions(state: &mut DbState, keys: &[String]) -> io::Result<()> {
+    if keys.is_empty() || state.tx_active {
+        return Ok(());
+    }
+    if keys.iter().all(|key| parse_numeric_filename(key).is_some()) {
+        prepare_for_append(state)?;
+        let mut data = Vec::new();
+        for key in keys {
+            let Some(value) = parse_numeric_filename(key) else {
+                continue;
+            };
+            data.push(OP_DELETE);
+            put_varint(&mut data, value);
+            put_varint(&mut data, state.tombstones.get(key).copied().unwrap_or(0));
+            data.push(OP_END);
+        }
+        append_bytes(&state.db_path, &data)?;
+        return Ok(());
+    }
+    write_map_to_disk(state, false, false)
 }
 
 fn prepare_for_append(state: &mut DbState) -> io::Result<()> {
@@ -666,6 +763,7 @@ impl ThumbDb {
 
     pub fn set(&self, key: &str, value: &str) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        state.tombstones.remove(key);
         if state.tx_active {
             state.map.insert(key.to_string(), value.to_string());
             return Ok(());
@@ -704,6 +802,7 @@ impl ThumbDb {
         hash: &[u8],
     ) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        state.tombstones.remove(filename);
         prepare_for_append(&mut state)?;
         let persisted_dirs = state.header.dir_table_size as usize;
         let sequence = state.current_record_seq;
@@ -769,23 +868,56 @@ impl ThumbDb {
 
     pub fn delete(&self, key: &str) -> io::Result<bool> {
         let mut state = self.state.lock().unwrap();
-        let existed = state.map.remove(key).is_some();
-        state.records.remove(key);
-        if state.tx_active {
-            return Ok(existed);
-        }
-        let Some(filename_value) = parse_numeric_filename(key) else {
-            write_map_to_disk(&mut state, false, false)?;
-            return Ok(existed);
-        };
-        prepare_for_append(&mut state)?;
-        let mut marker = Vec::new();
-        marker.push(OP_DELETE);
-        put_varint(&mut marker, filename_value);
-        put_varint(&mut marker, now_seconds());
-        marker.push(OP_END);
-        append_bytes(&state.db_path, &marker)?;
+        let keys = [key.to_string()];
+        let existed = record_tombstones(&mut state, &keys) > 0;
+        persist_deletions(&mut state, &keys)?;
         Ok(existed)
+    }
+
+
+
+
+
+
+    pub fn tombstone(&self, key: &str) -> io::Result<bool> {
+        self.delete(key)
+    }
+
+    pub fn is_tombstoned(&self, key: &str) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.tombstones.contains_key(key))
+            .unwrap_or(false)
+    }
+
+    pub fn tombstone_timestamp(&self, key: &str) -> Option<u64> {
+        self.state.lock().ok()?.tombstones.get(key).copied()
+    }
+
+    pub fn tombstone_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.tombstones.len())
+            .unwrap_or(0)
+    }
+
+
+
+
+    pub fn sweep_missing_media(&self) -> io::Result<usize> {
+        let mut state = self.state.lock().unwrap();
+        let missing: Vec<String> = state
+            .map
+            .iter()
+            .filter(|(_, value)| media_is_missing(media_path_from_value(value.as_str())))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let removed = record_tombstones(&mut state, &missing);
+        persist_deletions(&mut state, &missing)?;
+        Ok(removed)
     }
 
     pub fn count(&self) -> usize {
@@ -828,8 +960,24 @@ impl ThumbDb {
             .take(record.hash_len.min(16))
             .map(|byte| format!("{:02x}", byte))
             .collect::<String>();
+        let perceptual_hash = if record.perceptual_hash_valid {
+            record
+                .perceptual_hash
+                .iter()
+                .map(|byte| format!("{:02x}", byte))
+                .collect::<String>()
+        } else {
+            String::new()
+        };
+        let dir_indexes = record
+            .dir_indexes
+            .iter()
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let codec = json_escape(record.codec_info.as_deref().unwrap_or(""));
         Some(format!(
-            "{{\"record_seq\":{},\"timestamp\":{},\"media_type\":\"{}\",\"animated\":{},\"thumb_mode\":{},\"hash_mode\":\"{}\",\"hash\":\"{}\",\"dir_count\":{},\"width\":{},\"height\":{},\"duration\":{},\"crc32\":{},\"orientation\":{},\"gps_lat\":{:.6},\"gps_lon\":{:.6}}}",
+            "{{\"record_seq\":{},\"timestamp\":{},\"media_type\":\"{}\",\"animated\":{},\"thumb_mode\":{},\"hash_mode\":\"{}\",\"hash\":\"{}\",\"dir_count\":{},\"dir_indexes\":[{}],\"width\":{},\"height\":{},\"duration\":{},\"crc32\":{},\"orientation\":{},\"perceptual_hash\":\"{}\",\"perceptual_hash_valid\":{},\"codec\":\"{}\",\"gps_lat\":{:.6},\"gps_lon\":{:.6}}}",
             record.sequence,
             record.timestamp,
             record.meta.media_type.name(),
@@ -838,11 +986,15 @@ impl ThumbDb {
             record.meta.hash_mode.name(),
             hash,
             record.dir_count,
+            dir_indexes,
             record.width,
             record.height,
             record.duration,
             record.crc32,
             record.orientation,
+            perceptual_hash,
+            if record.perceptual_hash_valid { "true" } else { "false" },
+            codec,
             record.gps_lat,
             record.gps_lon
         ))
@@ -855,6 +1007,7 @@ impl ThumbDb {
         }
         state.tx_snapshot = Some(state.map.clone());
         state.tx_snapshot_records = Some(state.records.clone());
+        state.tx_snapshot_tombstones = Some(state.tombstones.clone());
         state.tx_active = true;
         Ok(())
     }
@@ -870,6 +1023,9 @@ impl ThumbDb {
         if let Some(snapshot) = state.tx_snapshot_records.take() {
             state.records = snapshot;
         }
+        if let Some(snapshot) = state.tx_snapshot_tombstones.take() {
+            state.tombstones = snapshot;
+        }
         state.tx_active = false;
         Ok(())
     }
@@ -881,6 +1037,7 @@ impl ThumbDb {
         }
         let snapshot = state.tx_snapshot.take().unwrap_or_default();
         let _snapshot_records = state.tx_snapshot_records.take();
+        let _snapshot_tombstones = state.tx_snapshot_tombstones.take();
         state.tx_active = false;
 
         let changed: Vec<(String, String)> = state
@@ -896,6 +1053,7 @@ impl ThumbDb {
             .collect();
         for key in &deleted {
             state.records.remove(key);
+            state.tombstones.insert(key.clone(), now_seconds());
         }
 
         if !deleted.is_empty() {
@@ -1418,12 +1576,60 @@ mod tests {
         {
             let db = ThumbDb::open(&path).unwrap();
             db.set("123", "C:\\photos\\123.jpg").unwrap();
-            db.delete("123").unwrap();
+            db.tombstone("123").unwrap();
+            assert!(db.is_tombstoned("123"));
+            assert_eq!(db.tombstone_count(), 1);
+            db.compact().unwrap();
+            assert!(db.is_tombstoned("123"));
         }
         {
             let db = ThumbDb::open(&path).unwrap();
             assert_eq!(db.get("123"), None);
+            assert!(db.is_tombstoned("123"));
+            assert!(db.validate() == 0);
         }
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn sweep_missing_media_tombstones_stale_records() {
+        let path = temp_db_path("sweep-media");
+        let root = path.parent().unwrap().to_path_buf();
+        let live = root.join("live.jpg");
+        fs::write(&live, b"not-a-real-jpeg").unwrap();
+        let live_path = live.to_string_lossy().into_owned();
+        let gone_path = root.join("gone.jpg").to_string_lossy().into_owned();
+        {
+            let db = ThumbDb::open(&path).unwrap();
+            db.set("live", &live_path).unwrap();
+            db.set("gone", &gone_path).unwrap();
+            assert_eq!(db.sweep_missing_media().unwrap(), 1);
+            assert_eq!(db.get("gone"), None);
+            assert!(db.is_tombstoned("gone"));
+            assert_eq!(db.get("live").as_deref(), Some(live_path.as_str()));
+            db.compact().unwrap();
+            assert_eq!(db.get("gone"), None);
+        }
+        {
+            let db = ThumbDb::open(&path).unwrap();
+            assert_eq!(db.get("gone"), None);
+            assert_eq!(db.get("live").as_deref(), Some(live_path.as_str()));
+            assert!(db.validate() == 0);
+        }
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn setting_a_tombstoned_key_clears_the_tombstone() {
+        let path = temp_db_path("resurrect");
+        let db = ThumbDb::open(&path).unwrap();
+        db.set("abc", "C:\\photos\\abc.jpg").unwrap();
+        db.delete("abc").unwrap();
+        assert!(db.is_tombstoned("abc"));
+        db.set("abc", "C:\\photos\\abc.jpg").unwrap();
+        assert!(!db.is_tombstoned("abc"));
+        assert_eq!(db.get("abc").as_deref(), Some("C:\\photos\\abc.jpg"));
+        drop(db);
         cleanup_db(&path);
     }
 

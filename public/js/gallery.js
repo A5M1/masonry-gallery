@@ -10,7 +10,8 @@
 		firstLoad = true,
 		lastItemObserver = null,
 		pollTimer = null,
-		pollDelay = 1500;
+		pollDelay = 1500,
+		thumbSocket = null;
 	const galleryContainer = $("#gallery");
 	const loadingIndicator = $("#loading");
 
@@ -253,6 +254,7 @@
 
 						sweepThumbs();
 						startPoll(700);
+						subscribeThumbSocket();
 						initFancybox();
 					}
 
@@ -500,12 +502,24 @@
 			true
 		);
 	}
-var wsHealthy = false;
+function subscribeThumbSocket() {
+	try {
+		if (thumbSocket && thumbSocket.readyState === WebSocket.OPEN) {
+			thumbSocket.send(
+				JSON.stringify({
+					type: "subscribe",
+					path: currentDir
+				})
+			);
+		}
+	} catch (e) {}
+}
 function setupThumbSocket() {
 	try {
 		var proto = location.protocol === "https:" ? "wss://" : "ws://";
 		var wsUrl = proto + location.host + "/ws";
 		var ws = new WebSocket(wsUrl);
+		thumbSocket = ws;
 		ws.addEventListener("open", function () {
 			console.log("Thumbnail WebSocket connected");
 			ws.send(
@@ -557,6 +571,7 @@ function setupThumbSocket() {
 			} catch (e) {}
 		});
 		ws.addEventListener("close", function () {
+			if (thumbSocket === ws) thumbSocket = null;
 			console.log("Thumbnail WebSocket disconnected, reconnecting...");
 			setTimeout(setupThumbSocket, 3000);
 		});

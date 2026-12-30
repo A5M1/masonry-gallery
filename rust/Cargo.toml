@@ -4,8 +4,12 @@ members = ["db", "view", "tdb-editor"]
 default-members = ["db", "view"]
 
 [profile.release]
-opt-level = "z"
-lto = true
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release-size]
+inherits = "release"
+opt-level = "z"

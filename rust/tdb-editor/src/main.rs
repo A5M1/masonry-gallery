@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use galleria::db::format::Record;
-use galleria::ThumbDb;
+
+mod galleria_ffi;
+use galleria_ffi::{Db, RecordDetail};
 
 #[derive(Clone)]
 struct Entry {
@@ -14,11 +15,11 @@ struct Entry {
 
 struct TdbEditor {
     path_input: String,
-    db: Option<ThumbDb>,
+    db: Option<Db>,
     entries: Vec<Entry>,
     filter: String,
     selected: Option<String>,
-    record: Option<Record>,
+    record: Option<RecordDetail>,
     key_edit: String,
     value_edit: String,
     new_key: String,
@@ -80,7 +81,7 @@ impl TdbEditor {
             self.fail(format!("Not a file: {path}"));
             return;
         }
-        match ThumbDb::open(&path) {
+        match Db::open(&path) {
             Ok(db) => {
                 self.path_input = path.clone();
                 self.db = Some(db);
@@ -104,7 +105,7 @@ impl TdbEditor {
             self.fail(format!("Refusing to overwrite existing file: {path}"));
             return;
         }
-        match ThumbDb::create(&path) {
+        match Db::open(&path) {
             Ok(db) => {
                 self.path_input = path.clone();
                 self.db = Some(db);
@@ -365,7 +366,7 @@ impl TdbEditor {
         ui.horizontal(|ui| {
             if let Some(db) = &self.db {
                 ui.label(
-                    egui::RichText::new(db.db_path().display().to_string())
+                    egui::RichText::new(db.path().display().to_string())
                         .monospace()
                         .small(),
                 );
@@ -448,7 +449,7 @@ impl TdbEditor {
         let parent = self
             .db
             .as_ref()
-            .and_then(|db| db.db_path().parent().map(|parent| parent.to_path_buf()));
+            .and_then(|db| db.path().parent().map(|parent| parent.to_path_buf()));
 
         if self.thumb_key.as_deref() != Some(key.as_str()) {
             self.thumb_key = Some(key.clone());
@@ -491,6 +492,7 @@ impl TdbEditor {
     fn details(&mut self, ui: &mut egui::Ui) {
         self.show_thumbnail(ui);
         let record = self.record.clone();
+        let selected = self.selected.clone().unwrap_or_default();
         if let Some(record) = &record {
             ui.heading("Record detail");
             egui::Grid::new("record_detail_grid")
@@ -498,18 +500,22 @@ impl TdbEditor {
                 .spacing([16.0, 4.0])
                 .striped(true)
                 .show(ui, |ui| {
-                    kv(ui, "Key", &record.filename);
-                    kv(ui, "Sequence", &record.sequence.to_string());
+                    kv(ui, "Key", &selected);
+                    kv(ui, "Sequence", &record.record_seq.to_string());
                     kv(
                         ui,
                         "Timestamp",
-                        &format!("{} ({})", fmt_timestamp(record.timestamp), record.timestamp),
+                        &format!(
+                            "{} ({})",
+                            fmt_timestamp(record.timestamp),
+                            record.timestamp
+                        ),
                     );
-                    kv(ui, "Media type", record.meta.media_type.name());
-                    kv(ui, "Animated", if record.meta.animated { "yes" } else { "no" });
-                    kv(ui, "Thumb mode", &record.meta.thumb_mode.to_string());
-                    kv(ui, "Hash mode", record.meta.hash_mode.name());
-                    kv(ui, "Hash", &hex(&record.hash));
+                    kv(ui, "Media type", &record.media_type);
+                    kv(ui, "Animated", if record.animated { "yes" } else { "no" });
+                    kv(ui, "Thumb mode", &record.thumb_mode.to_string());
+                    kv(ui, "Hash mode", &record.hash_mode);
+                    kv(ui, "Hash", &record.hash);
                     kv(
                         ui,
                         "Dimensions",
@@ -519,16 +525,17 @@ impl TdbEditor {
                     kv(ui, "CRC32", &format!("{:08x}", record.crc32));
                     kv(ui, "Orientation", &record.orientation.to_string());
                     let perceptual = if record.perceptual_hash_valid {
-                        hex(&record.perceptual_hash)
+                        record.perceptual_hash.clone()
                     } else {
                         "n/a".to_string()
                     };
                     kv(ui, "Perceptual hash", &perceptual);
-                    kv(
-                        ui,
-                        "Codec",
-                        record.codec_info.as_deref().unwrap_or("n/a"),
-                    );
+                    let codec = if record.codec.is_empty() {
+                        "n/a"
+                    } else {
+                        record.codec.as_str()
+                    };
+                    kv(ui, "Codec", codec);
                     kv(
                         ui,
                         "Directories",
@@ -718,10 +725,6 @@ fn kv(ui: &mut egui::Ui, key: &str, value: &str) {
     ui.label(key);
     ui.monospace(value);
     ui.end_row();
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn fmt_timestamp(seconds: u64) -> String {
