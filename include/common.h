@@ -61,7 +61,6 @@ typedef struct stat stat_t;
 #include <signal.h>
 #include <assert.h>
 #include <strings.h>
-
 #include <ctype.h>
 #include <math.h>
 #include <stdarg.h>

@@ -1,0 +1,16 @@
+[package]
+name = "tdb-editor"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "tdb-editor"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.32"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
